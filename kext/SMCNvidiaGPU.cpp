@@ -972,10 +972,13 @@ protected:
 static bool nvsmc_ioreg_value(const char *serviceProp, const char *field, int *out)
 {
     if (!serviceProp || !field || !out) return false;
+    // getResourceService() returns a borrowed singleton — MUST NOT be released by the caller
+    // (see IOService.h). getProperty() returns a retained OSObject that we must release.
     IOService *root = IOService::getResourceService();
     if (!root) return false;
     bool ok = false;
-    if (OSString *s = OSDynamicCast(OSString, root->getProperty(serviceProp))) {
+    OSObject *prop = root->getProperty(serviceProp);
+    if (OSString *s = OSDynamicCast(OSString, prop)) {
         const char *text = s->getCStringNoCopy();
         if (text) {
             const char *p = strstr(text, field);
@@ -995,7 +998,7 @@ static bool nvsmc_ioreg_value(const char *serviceProp, const char *field, int *o
             }
         }
     }
-    root->release();
+    if (prop) prop->release();
     return ok;
 }
 

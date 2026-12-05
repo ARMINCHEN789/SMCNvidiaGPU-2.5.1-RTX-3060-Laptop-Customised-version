@@ -184,3 +184,38 @@ sysctl kern.nvgpustate kern.nvgpulayoutsrc kern.nvgpupower
 
 重编产物：kext 150816 B，UUID `0514DCBB-14C8-3CF0-863D-FFF6A83BFAEA`，
 sha256 `fb9caa6a5a674c3105a3e80d…`。
+
+---
+
+## 7. 修订：修复启动卡死（refcount bug）
+
+**症状**：2.5.1 初版装上后系统启动卡死，禁用该 kext 即可正常进入。
+
+**根因**：`nvsmc_ioreg_value()` 移植时把引用计数搞反了。IOKit 头文件 `IOService.h` 对
+`getResourceService()` 明确写着 *"It should not be released by the caller"*（返回系统持有的
+borrowed 单例），而 `getProperty()` 返回的是 **retained** 对象，调用方必须 release。初版写成：
+
+```cpp
+IOService *root = IOService::getResourceService();
+...
+root->release();          // 错误：释放了不该释放的单例
+// getProperty() 的返回值 s 没有 release —— 内存泄漏
+```
+
+该函数在 `tick()` 里每秒被调用多次（每次刷新读 4 个字段），反复多释放单例会破坏 IOResources
+的引用计数，导致启动阶段卡死。
+
+**修复**：去掉 `root->release()`，改为 release `getProperty()` 返回的对象：
+
+```cpp
+IOService *root = IOService::getResourceService();   // borrowed，不 release
+OSObject *prop = root->getProperty(serviceProp);     // retained
+...
+if (prop) prop->release();
+```
+
+反汇编验证：修复后 `nvsmc_ioreg_value` 只在 `getProperty` 返回值非 null 时调用一次
+`release`（vtable +0x28），与原版定制 kext 的语义完全一致。`getResourceService` 返回值
+只用于那一次 `getProperty` 调用，不再被 release。
+
+修复版 UUID `DDCE3613-29CC-3351-906D-42FB2DBF51E3`，sha256 `e33d9464…`，仍为 2.5.1。

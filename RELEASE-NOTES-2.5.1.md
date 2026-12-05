@@ -1,3 +1,8 @@
+
+> **重要修订（同日）**：初版 2.5.1 因 `nvsmc_ioreg_value()` 误释放 `getResourceService()`
+> 返回的单例（IOKit 明确禁止），导致启动卡死。已修复为仅释放 `getProperty()` 的返回值，
+> 与原版定制 kext 语义一致。当前 Release 附件为**修复后**的构建（sha256 `e33d9464…`）。
+
 ## SMCNvidiaGPU 2.5.1 — RTX 3060 Laptop 定制版
 
 面向 NullMoth NVRM 3.2（620.70.06）+ RTX 3060 Laptop（GA106）的机器专用构建，基于上游 v2.5。
