@@ -972,12 +972,15 @@ protected:
 static bool nvsmc_ioreg_value(const char *serviceProp, const char *field, int *out)
 {
     if (!serviceProp || !field || !out) return false;
-    // getResourceService() returns a borrowed singleton — MUST NOT be released by the caller
-    // (see IOService.h). getProperty() returns a retained OSObject that we must release.
+    // getResourceService() returns a BORROWED singleton — never release it
+    // (IOService.h: "It should not be released by the caller").
+    // copyProperty() returns a RETAINED object that MUST be released — this is
+    // the pairing the original machine-specific kext used. Using getProperty()
+    // (borrowed) with a release corrupts the registry and panics the kernel.
     IOService *root = IOService::getResourceService();
     if (!root) return false;
     bool ok = false;
-    OSObject *prop = root->getProperty(serviceProp);
+    OSObject *prop = root->copyProperty(serviceProp);   // retained — release below
     if (OSString *s = OSDynamicCast(OSString, prop)) {
         const char *text = s->getCStringNoCopy();
         if (text) {
@@ -998,7 +1001,7 @@ static bool nvsmc_ioreg_value(const char *serviceProp, const char *field, int *o
             }
         }
     }
-    if (prop) prop->release();
+    if (prop) prop->release();   // balanced by copyProperty()'s retain
     return ok;
 }
 

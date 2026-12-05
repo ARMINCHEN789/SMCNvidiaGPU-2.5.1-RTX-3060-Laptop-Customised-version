@@ -187,35 +187,48 @@ sha256 `fb9caa6a5a674c3105a3e80d…`。
 
 ---
 
-## 7. 修订：修复启动卡死（refcount bug）
+## 7. 修订：修复两次启动崩溃（引用计数）
 
-**症状**：2.5.1 初版装上后系统启动卡死，禁用该 kext 即可正常进入。
+**症状**：2.5.1 装上后系统启动即内核崩溃；禁用该 kext 即可正常进入。
+捕获到的 panic（`Kernel-2026-12-05-160227.panic`）：
 
-**根因**：`nvsmc_ioreg_value()` 移植时把引用计数搞反了。IOKit 头文件 `IOService.h` 对
-`getResourceService()` 明确写着 *"It should not be released by the caller"*（返回系统持有的
-borrowed 单例），而 `getProperty()` 返回的是 **retained** 对象，调用方必须 release。初版写成：
-
-```cpp
-IOService *root = IOService::getResourceService();
-...
-root->release();          // 错误：释放了不该释放的单例
-// getProperty() 的返回值 s 没有 release —— 内存泄漏
+```
+panic(cpu 0): A kext releasing a(n) OSSymbol has corrupted the registry. @OSObject.cpp:224
+  org.nullmoth.SMCNvidiaGPU : __ZL17nvsmc_ioreg_valuePKcS0_Pi + 0x125
+  org.nullmoth.SMCNvidiaGPU : __ZN12SMCNvidiaGPU4tickEv + 0x3608
 ```
 
-该函数在 `tick()` 里每秒被调用多次（每次刷新读 4 个字段），反复多释放单例会破坏 IOResources
-的引用计数，导致启动阶段卡死。
+**根因（两次尝试都错在同一个函数）**：`nvsmc_ioreg_value()` 里读取 IOResources 属性时，
+引用计数配对搞错。IOKit 有两组语义完全不同的 API：
 
-**修复**：去掉 `root->release()`，改为 release `getProperty()` 返回的对象：
+| API | 返回值所有权 | 调用方 |
+|---|---|---|
+| `getResourceService()` | borrowed（系统持有） | **不得 release** |
+| `getProperty()` | borrowed（字典持有） | **不得 release** |
+| `copyProperty()` | retained（引用计数 +1） | **必须 release** |
+
+- 第一版：`root->release()`（释放 borrowed 单例）+ 漏 release → 错。
+- 第二版：改成 release `getProperty()` 的返回值 → 仍然错，`getProperty()` 是 borrowed，
+  release 它会让 IOResources 属性字典里的 OSSymbol 引用计数被破坏 → 上面的 panic。
+
+XNU 源码 `IORegistryEntry.cpp` 明确：`getProperty()` 直接返回字典对象、不 retain；
+只有 `copyProperty()` 内部 `obj->retain()` 后才返回。
+
+**最终修复**：完全照抄原版定制 kext 的配对——用 `copyProperty()` 取得 retained 对象，
+用完 `release()`：
 
 ```cpp
 IOService *root = IOService::getResourceService();   // borrowed，不 release
-OSObject *prop = root->getProperty(serviceProp);     // retained
-...
-if (prop) prop->release();
+OSObject *prop = root->copyProperty(serviceProp);    // retained
+... 解析 ...
+if (prop) prop->release();                           // 与 copyProperty 配对
 ```
 
-反汇编验证：修复后 `nvsmc_ioreg_value` 只在 `getProperty` 返回值非 null 时调用一次
-`release`（vtable +0x28），与原版定制 kext 的语义完全一致。`getResourceService` 返回值
-只用于那一次 `getProperty` 调用，不再被 release。
+反汇编验证：原版二进制链接了 `copyProperty` 符号并在该函数末尾 release（vtable +0x28）；
+修复版调用序列完全一致（copyProperty → OSDynamicCast → strstr/strlen → release），
+只是 vtable 偏移因编译 SDK 不同而异（0x118 vs 0x2e8），符号与语义相同。
 
-修复版 UUID `DDCE3613-29CC-3351-906D-42FB2DBF51E3`，sha256 `e33d9464…`，仍为 2.5.1。
+修复版 UUID `759DAF08-3898-3A66-A818-65E100FCA8C3`，sha256 `afeb7738…`，仍为 2.5.1。
+
+**经验教训**：移植 IOKit 代码时，borrowed（`get*`）与 retained（`copy*`）的配对必须逐字核对；
+release 一个 borrowed 对象造成的 registry 损坏会在随后的 tick 中触发内核 panic。
