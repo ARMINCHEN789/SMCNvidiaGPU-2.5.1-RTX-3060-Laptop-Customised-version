@@ -13,7 +13,7 @@ English: [README.en.md](README.en.md)
 | 数据 | 来源 |
 |---|---|
 | 温度 | RM `THERMAL_SYSTEM_EXECUTE_V2` |
-| 显存温度 | RUSD `temperatures[MEMORY]`（GB203 上为 GDDR7，约比核心高 15–20 °C） |
+| 显存温度 | RUSD `temperatures[MEMORY]`（固件提供时；部分型号为 GDDR7，约比核心高 15–20 °C） |
 | 核心 / 显存 / NVD 频率 | RM `CLK_DOMAINS` |
 | 占用率、引擎占用 | RM `UTIL_V2` |
 | P-State | RM `PERF` 查询 |
@@ -35,9 +35,9 @@ RUSD 是 GSP 固件维护的共享内存，只有驱动能创建，kext 借驱�
 菜单栏分两行显示温度、利用率、显存、频率与功耗；左键看读数（含占用最高的进程），右键是复制、刷新、
 开机自启动、菜单栏显示内容、语言等操作。
 
-![菜单栏程序](screenshots/menu-cn-1.9.png)
+![iStat Menus 实测读数](screenshots/istat-menus-rtx3060.png)
 
-![菜单栏](screenshots/menubar.png) ![菜单栏风扇](screenshots/menubar-fans.png)
+![菜单栏程序 GPU 详情](screenshots/menubar-rtx3060.png)
 
 - 「功耗与温度」里是**核心温度**和**显存温度**两行，都随温度自动变色（核心 60/75 度、显存 80/92 度
   转橙转红，GDDR7 常温就有 60 多度）；显卡不上报显存温度时该行自动隐藏；
@@ -49,35 +49,33 @@ RUSD 是 GSP 固件维护的共享内存，只有驱动能创建，kext 借驱�
 - `引擎` 一行给出 FB / 编 / 解 / JPG / OFA 五路利用率；功率上限被驱动钳制时显示「生效 ← 请求」，
   笔记本上开驱动的功耗预算（`nvrmtgp=1`）后还会多一行「电源预算」。
 
-## 环境
+## 环境（本机定制版）
 
-RTX 5080（GB203），macOS 26.7.1。上游驱动是 [nullmoth/nvidia-macos-driver](https://github.com/nullmoth/nvidia-macos-driver)，
-fork 链为 nullmoth → [HighDelay](https://github.com/HighDelay/nvidia-macos-driver) →
-[GeekAudio](https://github.com/GeekAudio/nvidia-macos-driver)。
+本仓库是针对 **ROG Zephyrus M16 / 幻16（GU603ZM）** 的专用构建：
 
-实测过：上游 3.1（NVIDIA 620.70.06）；HighDelay 与 GeekAudio 同步的 3.0.4 – 3.0.5 nvk 构建（多个，
-两个仓库版本对齐）；以及早期 GeekAudio 的
-[2.8.1 rc3](https://github.com/GeekAudio/nvidia-macos-driver/releases/tag/v2.8.1-geekaudio.1-rc3)（含 #479 遥测）。
-每个构建都逐字节核对签名后单独加表。
+- GPU：NVIDIA GeForce RTX 3060 Laptop GPU 6GB（GA106）
+- 驱动：NullMoth NVRM **3.2**（NVIDIA 620.70.06）
+- 系统：macOS 26
+
+kext 的绑定表按本机这份 NVRM 二进制现场解析生成（8 个入口函数 + 7 个 OBJGPU 字段偏移），
+sha256 `afeb7738…`，只匹配这一个驱动构建。同时恢复了 iStat Menus 的主机传感器桥接
+（CPU/GPU 风扇转速、`TC0P`/`CUS1` 温度别名、`PCPR`/`PCPT`/`PSTR`/`PGTR` 功率键）。
+
+> 绑定表与驱动二进制一一对应：**升级 NVRM 驱动后需重新编译本 kext**。上游原版见
+> [zzzyy678/SMCNvidiaGPU](https://github.com/zzzyy678/SMCNvidiaGPU)。
 
 ## 兼容性
 
 macOS 27 尚未支持：只在 macOS 15 / 26 上验证过，升级到 27 后 kext 可能加载不上或读不到数据。
 
-在 RTX 5080（GB203）+ [NullMoth 驱动](https://github.com/nullmoth/nvidia-macos-driver)上验证的驱动版本：
+本机验证的驱动版本：
 
 | 驱动版本 | 状态 | 绑定表 |
 |---|---|---|
-| 2.5.4 – 3.1 | ✅ | 内置 15 张，按二进制自动匹配 |
-| 其他版本 | 自适应 | 没有表时读盘解析（默认开启），读不出就拒绝绑定 |
+| NullMoth 3.2（620.70.06） | ✅ | 专用绑定表（afeb7738…），按本机二进制生成 |
+| 其他版本 | 需重编 | 绑定表与驱动二进制一一对应，升级后请重新编译 kext |
 
-这一段覆盖了上游的 2.6.x / 2.7.x / 2.8 / 2.8.1 / 2.9 / 3.0 / 3.1，以及 fork 链上的
-HighDelay 与 GeekAudio 同步的 3.0.4 – 3.0.5 nvk 构建、早期 GeekAudio 2.8.1 rc3（#479 遥测、重新链接过）——
-它们各自有独立的表，装哪一版都会自动认。
-
-上游 2.8.1 与 2.8 的代码布局完全一致（入口签名逐字节相同），共用同一张表；
-[GeekAudio v2.8.1-geekaudio.1-rc3](https://github.com/GeekAudio/nvidia-macos-driver/releases/tag/v2.8.1-geekaudio.1-rc3)
-叠加了 #479 遥测并重新链接，单独一张表。不匹配时只会拒绝绑定、不会乱调。
+不匹配时只会拒绝绑定、不会乱调。具体重编方法见下方「安装」。
 
 驱动 **2.7.2 起** 出于安全考虑不再把内核地址写成 `phys-for-va` 属性（任何程序都能读到）。本 kext **1.8 起**
 改用驱动留给内核客户端的 `nvDisplayPointers` 平台函数取地址，并保留两条兜底路径；1.7 及更早的 kext
@@ -205,7 +203,7 @@ iStat Menus 的 GPU 面板会把百分比键当成独立记录多显示一条风
 | `kern.nvgpulayoutsrc` | 当前布局从哪来：`current:<sha8>`、`table:<版本>`、`disk`、`forced:<版本>` |
 | `kern.nvgpucmd` | 1 = 照旧发 RM 控制命令；0 = 只用 RUSD 共享内存（可写，排查用） |
 
-`nvgputhermstat` 为 1 表示驱动接受了热传感器查询，`nvgputhermcount` 是传感器数量（本机 GB203 为 1，只有 GPU 温度）。
+`nvgputhermstat` 为 1 表示驱动接受了热传感器查询，`nvgputhermcount` 是传感器数量（本机为 1，只有 GPU 温度）。
 
 ## 许可
 

@@ -21,7 +21,7 @@ Scripts and other tools can read the sysctls directly (none of this goes into SM
 | `kern.nvgputhermstat` `nvgputhermcount` `nvgputhermraw` | driver-side thermal sensor probe |
 
 `nvgputhermstat` is 1 when the driver accepted the thermal query and `nvgputhermcount` is the sensor count
-(1 on this GB203: the GPU sensor only).
+(1 on this machine: the GPU sensor only).
 
 It is injected by OpenCore (`EFI/OC/Kexts/SMCNvidiaGPU.kext`), never patches the NVIDIA driver, and needs
 no background process — all collection happens inside the kext, on the kernel side.
@@ -33,7 +33,7 @@ Chinese version: [README.md](README.md)
 | Data | Source |
 |---|---|
 | Temperature | RM `THERMAL_SYSTEM_EXECUTE_V2` |
-| VRAM temperature | RUSD `temperatures[MEMORY]` (GDDR7 on GB203, 15–20 °C above the core) |
+| VRAM temperature | RUSD `temperatures[MEMORY]` (when the firmware provides it; GDDR7 on some cards, 15–20 °C above the core) |
 | Core / memory / NVD clocks | RM `CLK_DOMAINS` |
 | Utilisation and engine load | RM `UTIL_V2` |
 | P-state | RM `PERF` query |
@@ -57,9 +57,9 @@ The menu bar shows temperature, utilization and VRAM on one line and clocks and 
 shows readings (including the busiest GPU processes), right click holds copy, refresh, start at login, menu bar
 contents and language.
 
-![Menu bar app](screenshots/menu-en-1.9.png)
+![iStat Menus live readings](screenshots/istat-menus-rtx3060.png)
 
-![Menu bar](screenshots/menubar.png) ![Menu bar fans](screenshots/menubar-fans.png)
+![Menu bar app GPU details](screenshots/menubar-rtx3060.png)
 
 - Power & temperature carries **core** and **VRAM** temperature side by side, both colour-coded as they heat
   up (core 60/75 °C, VRAM 80/92 °C — GDDR7 idles in the low 60s); the VRAM row hides itself when the card
@@ -74,38 +74,33 @@ contents and language.
   limit the row reads `effective ← requested`, and on laptops with the driver's power budget (`nvrmtgp=1`)
   a `Power budget` row says whether it follows the mains or the battery.
 
-## Tested on
+## Tested on (this machine's custom build)
 
-RTX 5080 (GB203), macOS 26.7.1. The driver comes from
-[nullmoth/nvidia-macos-driver](https://github.com/nullmoth/nvidia-macos-driver); the fork chain is
-nullmoth → [HighDelay](https://github.com/HighDelay/nvidia-macos-driver) →
-[GeekAudio](https://github.com/GeekAudio/nvidia-macos-driver).
+This repository is a machine-specific build for the **ROG Zephyrus M16 / Zephyrus M16 (GU603ZM)**:
 
-Tested: upstream 3.1 (NVIDIA 620.70.06); the 3.0.4 – 3.0.5 nvk builds that HighDelay and GeekAudio keep in
-sync (several builds, versions aligned across both repos); and GeekAudio's earlier
-[2.8.1 rc3](https://github.com/GeekAudio/nvidia-macos-driver/releases/tag/v2.8.1-geekaudio.1-rc3) (with the #479
-telemetry). Every build had its signatures checked byte-for-byte before getting a table.
+- GPU: NVIDIA GeForce RTX 3060 Laptop GPU 6GB (GA106)
+- Driver: NullMoth NVRM **3.2** (NVIDIA 620.70.06)
+- OS: macOS 26
+
+The binding table was generated live from this machine's NVRM binary (8 entry points + 7 OBJGPU field
+offsets), sha256 `afeb7738…`, and matches only this one driver build. The iStat Menus host-sensor bridge
+is also restored (CPU/GPU fan RPM, `TC0P`/`CUS1` temperature aliases, `PCPR`/`PCPT`/`PSTR`/`PGTR` power keys).
+
+> The binding table is tied one-to-one to the driver binary: **after updating NVRM, rebuild this kext**.
+> The upstream project is [zzzyy678/SMCNvidiaGPU](https://github.com/zzzyy678/SMCNvidiaGPU).
 
 ## Compatibility
 
 macOS 27 is not supported yet: everything is verified on macOS 15 and 26 only, and on 27 the kext may fail to load or read nothing.
 
-Driver builds tested on an RTX 5080 (GB203) with the
-[NullMoth driver](https://github.com/nullmoth/nvidia-macos-driver):
+Driver builds tested on this machine:
 
 | Driver | Status | Binding table |
 |---|---|---|
-| 2.5.4 – 3.1 | ✅ | 15 built in, matched by binary |
-| anything else | automatic | layout read from disk (on by default); refused if it cannot be decoded |
+| NullMoth 3.2 (620.70.06) | ✅ | dedicated table (afeb7738…), generated from this machine's binary |
+| anything else | rebuild needed | the table is tied to the driver binary; rebuild the kext after an update |
 
-That range covers upstream 2.6.x / 2.7.x / 2.8 / 2.8.1 / 2.9 / 3.0 / 3.1, plus the 3.0.4 – 3.0.5 nvk builds that
-HighDelay and GeekAudio keep in sync and GeekAudio's earlier 2.8.1 rc3 (#479 telemetry, relinked) — each has its
-own table and is matched automatically.
-
-Upstream 2.8.1 keeps the exact code layout of 2.8 (every entry signature is byte-identical), so both share
-one table. [GeekAudio v2.8.1-geekaudio.1-rc3](https://github.com/GeekAudio/nvidia-macos-driver/releases/tag/v2.8.1-geekaudio.1-rc3)
-adds the #479 telemetry and is relinked, hence its own table. A build that matches nothing is refused rather
-than mis-called.
+A build that matches nothing is refused rather than mis-called. See "Install" below for the rebuild steps.
 
 Driver **2.7.2 and later** no longer publish the kernel address as a `phys-for-va` property (any process could read it).
 From kext **1.8** on the address comes from the `nvDisplayPointers` platform function the driver offers to
