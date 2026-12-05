@@ -941,7 +941,19 @@ protected:
     }
 };
 
-/// GPU fan speed (fpe2, the type Apple uses for F0Ac..): read straight from the RUSD per-fan array.
+/* --- host-sensor bridge for iStat Menus (from the machine-specific build) ----------
+ * AsusWmi.kext publishes "cpu_fan_rpm=%u gpu_fan_rpm=%u" and IntelPower.kext publishes
+ * "tctl=%d pkg_mw=%llu" as strings on IOResources. iStat Menus does not read those strings;
+ * mirror them into SMC keys (below) and PerformanceStatistics (in publish()). */
+static int gIstatCpuTempC;
+static int gIstatCpuPowerMw;
+static int gIstatGpuPowerMw;
+static int gIstatTotalPowerMw;
+static int gIstatCpuFanRpm;
+static int gIstatGpuFanRpm;
+
+/// GPU fan speed (fpe2, the type Apple uses for F0Ac..): read from RUSD, with the ASUS EC reading as a
+/// fallback — on this laptop the GSP does not report a fan slot in RUSD.
 class GPUFanSpeedValue : public VirtualSMCValue {
     unsigned int fIndex;
 public:
@@ -949,6 +961,94 @@ public:
 protected:
     SMC_RESULT readAccess() override {
         int rpm = (!gDriverFanKeys && fIndex < 8) ? nvgpufans[fIndex] : 0;
+        if (rpm <= 0 && fIndex == 0 && !gDriverFanKeys && gIstatGpuFanRpm > 0)
+            rpm = gIstatGpuFanRpm;
+        *reinterpret_cast<uint16_t *>(data) = VirtualSMCAPI::encodeIntFp(SmcKeyTypeFpe2, (uint16_t)rpm);
+        return SmcSuccess;
+    }
+};
+
+/// Find `field=` inside an IOResources string property and parse its decimal value.
+static bool nvsmc_ioreg_value(const char *serviceProp, const char *field, int *out)
+{
+    if (!serviceProp || !field || !out) return false;
+    IOService *root = IOService::getResourceService();
+    if (!root) return false;
+    bool ok = false;
+    if (OSString *s = OSDynamicCast(OSString, root->getProperty(serviceProp))) {
+        const char *text = s->getCStringNoCopy();
+        if (text) {
+            const char *p = strstr(text, field);
+            if (p) {
+                p += strlen(field);
+                while (*p == ' ') p++;
+                int sign = 1;
+                if (*p == '-') { sign = -1; p++; }
+                int v = 0;
+                bool any = false;
+                while (*p >= '0' && *p <= '9') {
+                    v = v * 10 + (*p - '0');
+                    any = true;
+                    p++;
+                }
+                if (any) { *out = v * sign; ok = true; }
+            }
+        }
+    }
+    root->release();
+    return ok;
+}
+
+static void nvsmc_refresh_host_sensors()
+{
+    int v;
+    if (nvsmc_ioreg_value("IntelPowerSensors", "tctl=", &v) && v >= 1 && v <= 125000)
+        gIstatCpuTempC = (v + 500) / 1000;
+    if (nvsmc_ioreg_value("IntelPowerSensors", "pkg_mw=", &v) && v >= 0 && v < 500000)
+        gIstatCpuPowerMw = v;
+    if (nvsmc_ioreg_value("AsusWmiSensors", "cpu_fan_rpm=", &v) && v >= 1 && v <= 20000)
+        gIstatCpuFanRpm = v;
+    if (nvsmc_ioreg_value("AsusWmiSensors", "gpu_fan_rpm=", &v) && v >= 1 && v <= 20000)
+        gIstatGpuFanRpm = v;
+    gIstatGpuPowerMw = nvgpupower > 0 ? nvgpupower : 0;
+    gIstatTotalPowerMw = gIstatGpuPowerMw + gIstatCpuPowerMw;
+    if (gIstatTotalPowerMw <= 0) gIstatTotalPowerMw = gIstatCpuPowerMw;
+}
+
+/// CPU temperature (sp78), from IntelPower's DTS reading.
+class CpuTempValue : public VirtualSMCValue {
+protected:
+    SMC_RESULT readAccess() override {
+        if (gIstatCpuTempC <= 0) return SmcNotReadable;
+        *reinterpret_cast<uint16_t *>(data) = VirtualSMCAPI::encodeIntSp(SmcKeyTypeSp78, (int16_t)gIstatCpuTempC);
+        return SmcSuccess;
+    }
+};
+
+/// Power in watts (sp96), from a milliwatt source.
+class PowerValue : public VirtualSMCValue {
+    const int *fSource;
+public:
+    PowerValue(const int *src) : fSource(src) {}
+protected:
+    SMC_RESULT readAccess() override {
+        if (!fSource || *fSource <= 0) return SmcNotReadable;
+        int watts = (*fSource + 500) / 1000;
+        if (watts > 500) watts = 500;
+        *reinterpret_cast<uint16_t *>(data) = VirtualSMCAPI::encodeIntSp(SmcKeyTypeSp96, (int16_t)watts);
+        return SmcSuccess;
+    }
+};
+
+/// Fan RPM (fpe2) from a host sensor, e.g. the ASUS EC.
+class HostFanValue : public VirtualSMCValue {
+    const int *fSource;
+public:
+    HostFanValue(const int *src) : fSource(src) {}
+protected:
+    SMC_RESULT readAccess() override {
+        int rpm = (fSource && *fSource > 0) ? *fSource : 0;
+        if (rpm > 0x3fff) rpm = 0x3fff;
         *reinterpret_cast<uint16_t *>(data) = VirtualSMCAPI::encodeIntFp(SmcKeyTypeFpe2, (uint16_t)rpm);
         return SmcSuccess;
     }
@@ -983,7 +1083,7 @@ public:
     static bool vsmcNotificationHandler(void *self, void *refCon, IOService *vsmc, IONotifier *notifier);
 private:
     VirtualSMCAPI::Plugin vsmcPlugin {
-        "SMCNvidiaGPU", parseModuleVersion("2.5"), VirtualSMCAPI::Version,
+        "SMCNvidiaGPU", parseModuleVersion("2.5.1"), VirtualSMCAPI::Version,
     };
     IONotifier *vsmcNotifier {nullptr};
     IOService *fNvrm {nullptr};
@@ -2205,10 +2305,23 @@ void SMCNvidiaGPU::publish()
         nvsmc_set_num(d, "BAR1 Total(MB)", (unsigned long long)nvgpubar1total);
         nvsmc_set_num(d, "BAR1 Free(MB)", (unsigned long long)nvgpubar1free);
     }
+    /* Host sensors from AsusWmi/IntelPower, exposed the way the machine-specific build did. */
+    if (gIstatCpuTempC > 0)
+        nvsmc_set_num(d, "CPU Temperature(C)", (unsigned long long)gIstatCpuTempC);
+    if (gIstatCpuPowerMw > 0)
+        nvsmc_set_num(d, "CPU Package Power(W)", ((unsigned long long)gIstatCpuPowerMw + 500) / 1000);
+    if (gIstatTotalPowerMw > 0)
+        nvsmc_set_num(d, "System Power(W)", ((unsigned long long)gIstatTotalPowerMw + 500) / 1000);
+    if (gIstatCpuFanRpm > 0)
+        nvsmc_set_num(d, "CPU Fan Speed(RPM)", (unsigned long long)gIstatCpuFanRpm);
+    if (gIstatGpuFanRpm > 0)
+        nvsmc_set_num(d, "GPU Fan Speed(RPM)", (unsigned long long)gIstatGpuFanRpm);
     /* Fan: a transient zero reading (or a missed poll) must not make the keys disappear for consumers that
      * re-read the dictionary on their own schedule (AMD Power Gadget drops the row when the key is missing),
      * so hold the last real reading for a minute. */
     int fan = nvgpufan;
+    /* This laptop's GSP does not report a fan slot through RUSD; the ASUS EC reading is the real GPU fan. */
+    if (fan <= 0 && gIstatGpuFanRpm > 0) fan = gIstatGpuFanRpm;
     if (fan == 0 && nvgpufan_last != 0 && (nvsens_now_ns() - nvgpufan_last_ns) < 60000000000ull)
         fan = nvgpufan_last;
     if (fan > 0) {
@@ -2330,6 +2443,9 @@ void SMCNvidiaGPU::tick()
         }
     }
 
+    /* Host sensors (AsusWmi/IntelPower) are independent of the NVIDIA driver binding. */
+    nvsmc_refresh_host_sensors();
+
     /* sysctl-fed sensors are published even when the driver is not the build the bindings came from */
     publish();
 }
@@ -2413,6 +2529,44 @@ bool SMCNvidiaGPU::start(IOService *provider)
                               VirtualSMCAPI::valueWithData(reinterpret_cast<const SMC_DATA *>(label),
                                                            sizeof label, SmcKeyTypeCh8s,
                                                            new GPUStringValue(text)));
+    }
+
+    /* iStat Menus host-sensor aliases from the machine-specific build. iStat probes several key names
+     * for CPU temperature/power, so publish the same reading under each alias it knows. */
+    static const char kCpuTempKeys[][4] = {
+        {'T','C','0','P'}, {'T','C','0','p'}, {'T','C','0','c'}, {'T','C','0','C'},
+        {'T','C','1','c'}, {'T','C','2','c'}, {'T','C','3','c'}, {'C','U','S','1'}
+    };
+    for (const auto &k : kCpuTempKeys)
+        VirtualSMCAPI::addKey(SMC_MAKE_IDENTIFIER(k[0], k[1], k[2], k[3]), vsmcPlugin.data,
+                              VirtualSMCAPI::valueWithSp(0, SmcKeyTypeSp78, new CpuTempValue()));
+
+    static const char kPowerKeys[][4] = {
+        {'P','C','P','R'}, {'P','C','P','T'}, {'P','S','T','R'}, {'P','G','T','R'}
+    };
+    const int *kPowerSources[4] = { &gIstatCpuPowerMw, &gIstatCpuPowerMw,
+                                    &gIstatTotalPowerMw, &gIstatGpuPowerMw };
+    for (int i = 0; i < 4; i++)
+        VirtualSMCAPI::addKey(SMC_MAKE_IDENTIFIER(kPowerKeys[i][0], kPowerKeys[i][1],
+                                                  kPowerKeys[i][2], kPowerKeys[i][3]), vsmcPlugin.data,
+                              VirtualSMCAPI::valueWithSp(0, SmcKeyTypeSp96, new PowerValue(kPowerSources[i])));
+
+    struct SystemFanKey { char key[4]; const int *source; const char *label; };
+    static const SystemFanKey kSystemFans[] = {
+        {{'F','0','A','c'}, &gIstatCpuFanRpm, "CPU Fan"},
+        {{'F','1','A','c'}, &gIstatGpuFanRpm, "GPU Fan"},
+    };
+    for (const auto &f : kSystemFans) {
+        VirtualSMCAPI::addKey(SMC_MAKE_IDENTIFIER(f.key[0], f.key[1], f.key[2], f.key[3]),
+                              vsmcPlugin.data, VirtualSMCAPI::valueWithFp(0, SmcKeyTypeFpe2,
+                              new HostFanValue(f.source)));
+        const char id[4] = { f.key[0], f.key[1], 'I', 'D' };
+        char label[32];
+        memset(label, ' ', sizeof label);
+        memcpy(label, f.label, strlen(f.label));
+        VirtualSMCAPI::addKey(SMC_MAKE_IDENTIFIER(id[0], id[1], id[2], id[3]), vsmcPlugin.data,
+                              VirtualSMCAPI::valueWithData(reinterpret_cast<const SMC_DATA *>(label),
+                              sizeof label, SmcKeyTypeCh8s, new GPUStringValue(f.label)));
     }
 
     VirtualSMCAPI::addKey(SMC_MAKE_IDENTIFIER('T','G','0','p'), vsmcPlugin.data, VirtualSMCAPI::valueWithSp(0, SmcKeyTypeSp78, new GPUTempValue()));
